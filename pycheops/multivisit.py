@@ -69,13 +69,16 @@ _ITMAX_ = 999
 #--------
 
 class CosineTerm(Term):
+    # Kernel k(tau) = sigma_j**2 * cos(omega_j*tau), i.e. the covariance
+    # obtained by marginalising over the coefficients of sin(omega_j*t) and
+    # cos(omega_j*t), each with a Gaussian prior of standard deviation sigma_j
     def __init__(self, omega_j, sigma_j):
         self.omega_j = omega_j
         self.sigma_j = sigma_j
     def get_coefficients(self):
         ar = np.empty(0)
         cr = np.empty(0)
-        ac = np.array([self.sigma_j])
+        ac = np.array([self.sigma_j**2])
         bc = np.zeros(1)
         cc = np.zeros(1)
         dc = np.array([self.omega_j])
@@ -267,7 +270,9 @@ class MultiVisit(object):
     Foremann-Mackey et al. (2017AJ....154..220F). This enables the
     coefficients of this "linear harmonic instrumental noise model" to be
     treated as nuisance parameters that are automatically marginalised
-    away by adding a suitable term (CosineTerm) to the covariance matrix. This
+    away by adding a suitable term (CosineTerm) to the covariance matrix. The
+    coefficients are assumed to have independent Gaussian priors with a
+    standard deviation equal to the rms of the flux in each dataset. This
     is all done transparently by setting "unroll=True". The number of harmonic
     terms is set by nroll, e.g., setting nroll=3 (default) includes terms
     up to sin(3.phi) and cos(3.phi). This requires that phi is a linear
