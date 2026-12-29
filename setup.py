@@ -84,6 +84,7 @@ setup(
             'emcee==3.1.6',
             'astroquery==0.4.11',
             'numba==0.57.1',
+            'pizzetti==0.7.1',
             'notebook==7.0.6',
             'lmfit==1.3.4',
             'corner==2.2.3',
