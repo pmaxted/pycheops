@@ -30,6 +30,7 @@ import numpy as np
 from lmfit.model import Model
 from lmfit.models import COMMON_INIT_DOC, COMMON_GUESS_DOC
 from numba import jit
+import pizzetti
 from .funcs import t2z, xyz_planet, vrad, tzero2tperi, esolve
 from scipy.optimize import brent, brentq
 from collections import OrderedDict
@@ -38,11 +39,53 @@ from pycheops.constants import c
 
 c_light = c/1000 # km/s
 
-__all__ = ['qpower2', 'ueclipse', 'TransitModel', 'EclipseModel', 
+__all__ = ['qpower2', 'power2', 'ueclipse', 'TransitModel', 'EclipseModel', 
            'FactorModel', 'ThermalPhaseModel', 'ReflectionModel',
            'RVModel', 'RVCompanion','EBLMModel', 'PlanetModel',
            'SpotCrossingModel','TransitModel1Spot', 'TransitModel2Spot',
            'HotPlanetModel', 'scaled_transit_fit', 'minerr_transit_fit']
+
+
+def power2(z, k, c, a):
+    r"""
+    Accurate transit light curves for the power-2 limb-darkening law via
+    ``pizzetti``.
+
+    The power-2 limb-darkening law is
+
+    .. math::
+        I(\mu) = 1 - c (1 - \mu^\alpha), \qquad \mu = \sqrt{1 - r^2}
+
+    Evaluates the occultation integral using ``pizzetti.occult`` [3]_, which
+    combines an elementary interior series with a proven truncation bound and
+    accurate limb quadrature. Flux errors remain below :math:`10^{-3}` ppm
+    across :math:`k \le 0.5`, eliminating the ingress/egress parameter and
+    stellar-density bias of :func:`qpower2` at comparable speed (~1.6x
+    :func:`qpower2` across a transit).
+
+    .. [3] Hippke, M., Agol, E. & Heller, R., 2026, arXiv:2612.20264
+
+    :param z: star-planet separation on the sky in stellar radii (1D array)
+    :param k: planet-star radius ratio (scalar, k > 0)
+    :param c: power-2 limb darkening coefficient
+    :param a: power-2 limb darkening exponent
+
+    :returns: light curve (normalised flux)
+    """
+    z_arr = np.ascontiguousarray(np.abs(np.asarray(z, dtype=np.float64)))
+    return pizzetti.occult(z_arr, float(k), [float(c), float(a)], 'power2')
+
+
+def _get_power2_kernel(kernel):
+    if kernel == 'power2':
+        return power2
+    if kernel == 'qpower2':
+        return qpower2
+    raise ValueError(
+        "Unknown transit kernel {!r}; expected 'power2' or 'qpower2'.".format(
+            kernel
+        )
+    )
 
 @jit(nopython=True)
 def qpower2(z,k,c,a):
@@ -57,7 +100,10 @@ def qpower2(z,k,c,a):
     Light curves are calculated using the qpower2 approximation [2]_. The
     approximation is accurate to better than 100ppm for radius ratio k < 0.1.
 
-    **N.B.** qpower2 is untested/inaccurate for values of k > 0.2
+    **N.B.** qpower2 is untested/inaccurate for values of k > 0.2, and its
+    ingress/egress Taylor expansion systematically biases transit-derived
+    stellar densities downward by ~0.4-2.8%. Use :func:`power2` for unbiased
+    light curves.
 
     .. [2] Maxted, P.F.L. & Gill, S., 2019A&A...622A..33M 
 
@@ -314,8 +360,9 @@ class TransitModel(Model):
     **N.B.** the mean stellar density in solar units is rho, but only if the 
     mass ratio q = M_planet/M_star is q << 1. 
 
-    The flux value outside of transit is 1. The light curve is calculated using
-    the qpower2 algorithm, which is fast but only accurate for k < ~0.3.
+    The flux value outside of transit is 1. By default, the light curve is
+    calculated using the ``pizzetti``-backed :func:`power2` kernel. Pass
+    ``kernel='qpower2'`` to use the legacy :func:`qpower2` approximation.
 
     If the input parameters are invalid or k>0.5 the model is returned as an
     array of value 1 everywhere.
@@ -326,9 +373,10 @@ class TransitModel(Model):
     """
 
     def __init__(self, independent_vars=['t'], prefix='', nan_policy='raise',
-                 **kwargs):
+                 kernel='power2', **kwargs):
         kwargs.update({'prefix': prefix, 'nan_policy': nan_policy,
                        'independent_vars': independent_vars})
+        _kernel = _get_power2_kernel(kernel)
 
         def _transit_func(t, T_0, P, D, W, b, f_c, f_s, h_1, h_2, l_3):
 
@@ -355,7 +403,7 @@ class TransitModel(Model):
             if False in np.isfinite(z): return np.ones_like(t)
             # Set z values where planet is behind star to a big nominal value
             z[m]  = 100
-            return (qpower2(z, k, c_2, a_2)+l_3)/(1+l_3)
+            return (_kernel(z, k, c_2, a_2)+l_3)/(1+l_3)
 
         super(TransitModel, self).__init__(_transit_func, **kwargs)
         self._set_paramhints_prefix()
@@ -426,9 +474,10 @@ class TransitModel1Spot(Model):
     """
 
     def __init__(self, independent_vars=['t'], prefix='', nan_policy='raise',
-                 **kwargs):
+                 kernel='power2', **kwargs):
         kwargs.update({'prefix': prefix, 'nan_policy': nan_policy,
                        'independent_vars': independent_vars})
+        _kernel = _get_power2_kernel(kernel)
 
         def _transit_func_1spot(t, T_0, P, D, W, b, f_c, f_s, h_1, h_2, l_3,
                                 t1, c1, w1, f1, s1 ):
@@ -461,7 +510,7 @@ class TransitModel1Spot(Model):
             if False in np.isfinite(z): return np.ones_like(t)
             # Set z values where planet is behind star to a big nominal value
             z[m]  = 100
-            r = qpower2(z, k, c_2, a_2)
+            r = _kernel(z, k, c_2, a_2)
             # Check this is not an eclipse of the companion
             z1,m1 = t2z(t1, T_0, P, sini, r_star, ecc, om, returnMask = True)
             if ~m1: 
@@ -539,9 +588,10 @@ class TransitModel2Spot(Model):
     """
 
     def __init__(self, independent_vars=['t'], prefix='', nan_policy='raise',
-                 **kwargs):
+                 kernel='power2', **kwargs):
         kwargs.update({'prefix': prefix, 'nan_policy': nan_policy,
                        'independent_vars': independent_vars})
+        _kernel = _get_power2_kernel(kernel)
 
         def _transit_func_2spot(t, T_0, P, D, W, b, f_c, f_s, h_1, h_2, l_3,
                                 t1, c1, w1, f1, s1, t2, c2, w2, f2, s2):
@@ -578,7 +628,7 @@ class TransitModel2Spot(Model):
             if False in np.isfinite(z): return np.ones_like(t)
             # Set z values where planet is behind star to a big nominal value
             z[m]  = 100
-            r = qpower2(z, k, c_2, a_2)
+            r = _kernel(z, k, c_2, a_2)
             # Check this is not an eclipse of the companion
             z1,m1 = t2z(t1, T_0, P, sini, r_star, ecc, om, returnMask = True)
             if ~m1: 
@@ -1180,9 +1230,10 @@ class PlanetModel(Model):
     """
 
     def __init__(self, independent_vars=['t'], prefix='', nan_policy='raise',
-                 **kwargs):
+                 kernel='power2', **kwargs):
         kwargs.update({'prefix': prefix, 'nan_policy': nan_policy,
                        'independent_vars': independent_vars})
+        _kernel = _get_power2_kernel(kernel)
 
         def _planet_func(t, T_0, P, D, W, b, A_g, f_c, f_s,
                 h_1, h_2, a_c, l_3):
@@ -1215,7 +1266,7 @@ class PlanetModel(Model):
             zt = z + 0   # copy 
             zt[m] = 100
             # Flux from the star including transits
-            f_star = qpower2(zt, k, c_2, a_2)
+            f_star = _kernel(zt, k, c_2, a_2)
             # Reflected light
             x_p,y_p,z_p = xyz_planet(t, T_0, P, sini, ecc, om)
             r = np.sqrt(x_p**2+y_p**2+z_p**2)
@@ -1333,9 +1384,10 @@ class HotPlanetModel(Model):
     """
 
     def __init__(self, independent_vars=['t'], prefix='', nan_policy='raise',
-                 **kwargs):
+                 kernel='power2', **kwargs):
         kwargs.update({'prefix': prefix, 'nan_policy': nan_policy,
                        'independent_vars': independent_vars})
+        _kernel = _get_power2_kernel(kernel)
 
         def _planet_func(t, T_0, P, D, W, b, F_min, F_max, ph_off, f_c, f_s,
                 h_1, h_2, a_c, l_3):
@@ -1370,7 +1422,7 @@ class HotPlanetModel(Model):
             zt = z + 0   # copy 
             zt[m] = 100
             # Flux from the star including transits
-            f_star = qpower2(zt, k, c_2, a_2)
+            f_star = _kernel(zt, k, c_2, a_2)
             # thermal phase effect
             A = F_max - F_min
             f_th = F_min + A*(1-np.cos(2*np.pi*((t-T_0)/P-ph_off)))/2
@@ -1465,9 +1517,10 @@ class EBLMModel(Model):
     """
 
     def __init__(self, independent_vars=['t'], prefix='', nan_policy='raise',
-                 **kwargs):
+                 kernel='power2', **kwargs):
         kwargs.update({'prefix': prefix, 'nan_policy': nan_policy,
                        'independent_vars': independent_vars})
+        _kernel = _get_power2_kernel(kernel)
 
         def _eblm_func(t, T_0, P, D, W, b, L, f_c, f_s, h_1, h_2, a_c, l_3):
             if (D <= 0) or (D > 0.25) or (W <= 0) or (b < 0):
@@ -1497,7 +1550,7 @@ class EBLMModel(Model):
             # Set z values where star 2 is behind star  1 to a large nominal
             # value for calculation of the transit
             z[m] = 100
-            lc =  qpower2(z, k, c_2, a_2)
+            lc =  _kernel(z, k, c_2, a_2)
             z,m = t2z(t-a_c, T_0, P, sini, r_star, ecc, om, returnMask=True)
             if False in np.isfinite(z): return np.ones_like(t)
             # Set z values where star  1 is behind star 2 to a large nominal
